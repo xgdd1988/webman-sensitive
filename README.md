@@ -25,6 +25,7 @@ composer require xgdd1988/webman-sensitive
 - 单进程常驻内存约 **4 MB**（对比原 60 MB，降约 95%），构造耗时 0.71 s → 0.003 s
 - `is` / `check` / `get` / `replace` / `mark` 检测结果与原实现一致，对外 API 不变
 - 请先卸载原包，然后在安装本包，使用方法不变。
+- 不要在运行期动态加词：sensitive_add() / sensitive_remove() / sensitive_custom() / setFile() 会退回原内存词树，单进程内存回升到约 60 MB。要改词就改 SensitiveWord.txt 后自动重编译。
 
 ## 配置
 ```php
