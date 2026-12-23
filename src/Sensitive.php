@@ -27,6 +27,13 @@ class Sensitive
 	protected \isszz\sensitive\HashMap|null $wordTree = null;
 
 	/**
+	 * 紧凑二进制 DFA 词库（存在编译产物时优先使用）
+	 *
+	 * @var \isszz\sensitive\Dfa|null
+	 */
+	protected ?\isszz\sensitive\Dfa $dfa = null;
+
+	/**
 	 * 存放待检测语句敏感词
 	 *
 	 * @var array|null
@@ -65,6 +72,24 @@ class Sensitive
 		// 配置中的干扰因子
 		$this->interferenceFactors = $config['interference_factors'] ?? [];
 
+		// 优先加载二进制 DFA；缺失或词库更新时自动重建，避免每个进程构建 PHP 对象树
+		$dfaFile = $config['dfa_file'] ?? Dfa::defaultFile();
+		$wordFile = null;
+		if ($mode != 'array') {
+			$wordFile = is_file($mode) ? $mode : config_path('plugin') . DIRECTORY_SEPARATOR . 'isszz' . DIRECTORY_SEPARATOR . 'webman-sensitive' . DIRECTORY_SEPARATOR . 'SensitiveWord.txt';
+		}
+		if ($wordFile !== null && is_file($wordFile)) {
+			try {
+				if (Dfa::ensureCompiled($wordFile, $dfaFile) && is_file($dfaFile)) {
+					$this->dfa = new Dfa($dfaFile);
+					return;
+				}
+			} catch (\Throwable $e) {
+				$this->dfa = null;
+				error_log('[isszz/sensitive] DFA load failed, fallback to text mode: ' . $e->getMessage());
+			}
+		}
+
 		if ($mode == 'array') {
 			$this->setTree($config['sensitive_words'] ?? []);
 		} else {
@@ -97,6 +122,10 @@ class Sensitive
 	 */
 	public function check(string $content)
 	{
+		if ($this->dfa !== null) {
+			return $this->checkDfa($content);
+		}
+
 		$this->contentLength = sensitive_mb_strlen($content, 'utf-8');
 
 		for ($length = 0; $length < $this->contentLength; $length++) {
@@ -240,6 +269,10 @@ class Sensitive
 	 */
 	public function get(string $content, $matchType = 1, $wordNum = 0)
 	{
+		if ($this->dfa !== null) {
+			return $this->getDfa($content, $matchType, $wordNum);
+		}
+
 		$this->contentLength = sensitive_mb_strlen($content, 'utf-8');
 		$badWordList = [];
 
@@ -315,6 +348,8 @@ class Sensitive
 	 */ 
 	public function add(string|array $words)
 	{
+		$this->fallbackFromDfa();
+
 		if(!$this->wordTree) {
 			throw new SensitiveException('Please initialize Sensitive first', 6);
 		}
@@ -340,6 +375,8 @@ class Sensitive
 	 */ 
 	public function remove(string|array $words, bool $once = false)
 	{
+		$this->fallbackFromDfa();
+
 		if(!$this->wordTree) {
 			throw new SensitiveException('Please initialize Sensitive first', 6);
 		}
@@ -421,6 +458,8 @@ class Sensitive
 	 */
 	public function setFile(string $file)
 	{
+		$this->dfa = null;
+
 		if (!is_file($file)) {
 			throw new SensitiveException('The sensitive words file does not exist', 3);
 		}
@@ -446,6 +485,8 @@ class Sensitive
 	 */
 	public function setTree(array|null $sensitiveWords = null)
 	{
+		$this->dfa = null;
+
 		if (empty($sensitiveWords)) {
 			throw new SensitiveException('The sensitive words cannot be empty', 2);
 		}
@@ -660,5 +701,143 @@ class Sensitive
 		}
 
 		return $pathMaps[$path];
+	}
+
+	/**
+	 * 基于二进制 DFA 的敏感词检测
+	 */
+	protected function checkDfa(string $content): bool
+	{
+		$chars = mb_str_split($content, 1, 'UTF-8');
+		$total = count($chars);
+		$dfa = $this->dfa;
+		$charMap = $dfa->charMap();
+		$endBits = $dfa->endBits();
+		$interference = array_flip($this->interferenceFactors);
+
+		for ($length = 0; $length < $total; $length++) {
+			$matchFlag = 0;
+			$state = 0;
+			for ($i = $length; $i < $total; $i++) {
+				$char = $chars[$i];
+				if (isset($interference[$char])) {
+					$matchFlag++;
+					continue;
+				}
+
+				$cid = $charMap[$char] ?? -1;
+				if ($cid < 0) {
+					break;
+				}
+
+				$next = $dfa->transition($state, $cid);
+				if ($next < 0) {
+					break;
+				}
+
+				$state = $next;
+				$matchFlag++;
+
+				if ((ord($endBits[$state >> 3]) & (1 << ($state & 7))) !== 0) {
+					return true;
+				}
+			}
+
+			if ($matchFlag <= 0) {
+				continue;
+			}
+			$length += $matchFlag - 1;
+		}
+
+		return false;
+	}
+
+	/**
+	 * 基于二进制 DFA 的敏感词提取
+	 */
+	protected function getDfa(string $content, $matchType = 1, $wordNum = 0): array
+	{
+		$chars = mb_str_split($content, 1, 'UTF-8');
+		$total = count($chars);
+		$dfa = $this->dfa;
+		$charMap = $dfa->charMap();
+		$endBits = $dfa->endBits();
+		$interference = array_flip($this->interferenceFactors);
+		$badWordList = [];
+
+		for ($length = 0; $length < $total; $length++) {
+			$matchFlag = 0;
+			$flag = false;
+			$state = 0;
+			for ($i = $length; $i < $total; $i++) {
+				$char = $chars[$i];
+				if (isset($interference[$char])) {
+					$matchFlag++;
+					continue;
+				}
+
+				$cid = $charMap[$char] ?? -1;
+				if ($cid < 0) {
+					break;
+				}
+
+				$next = $dfa->transition($state, $cid);
+				if ($next < 0) {
+					break;
+				}
+
+				$state = $next;
+				$matchFlag++;
+
+				if ((ord($endBits[$state >> 3]) & (1 << ($state & 7))) === 0) {
+					continue;
+				}
+
+				$flag = true;
+				if ($matchType === 1) {
+					break;
+				}
+			}
+
+			if (!$flag) {
+				$matchFlag = 0;
+			}
+
+			if ($matchFlag > 0) {
+				$badWordList[] = $this->ltrimInterferenceFactorBadWord(implode('', array_slice($chars, $length, $matchFlag)));
+
+				if ($wordNum > 0 && count($badWordList) == $wordNum) {
+					return $badWordList;
+				}
+
+				$length += $matchFlag - 1;
+			}
+		}
+
+		return $badWordList;
+	}
+
+	/**
+	 * 动态改词时退回内存词树，保持原有 API 兼容
+	 */
+	protected function fallbackFromDfa(): void
+	{
+		if ($this->dfa === null) {
+			return;
+		}
+
+		$this->dfa = null;
+		$config = config('plugin.isszz.webman-sensitive.app', []);
+		$mode = $config['mode'] ?? 'file';
+
+		if ($mode == 'array') {
+			$this->setTree($config['sensitive_words'] ?? []);
+			return;
+		}
+
+		$file = is_file($mode) ? $mode : config_path('plugin') . DIRECTORY_SEPARATOR . 'isszz' . DIRECTORY_SEPARATOR . 'webman-sensitive' . DIRECTORY_SEPARATOR . 'SensitiveWord.txt';
+		if (is_file($file)) {
+			$this->setFile($file);
+		}
 	}
 }

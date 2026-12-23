@@ -2,18 +2,29 @@
 Webman 敏感词检测，过滤，标记
 
 <p>
-    <a href="https://packagist.org/packages/isszz/webman-sensitive"><img src="https://img.shields.io/badge/php->=8.0-8892BF.svg" alt="Minimum PHP Version"></a>
-    <a href="https://packagist.org/packages/isszz/webman-sensitive"><img src="https://img.shields.io/badge/webman->=1.4.x-8892BF.svg" alt="Minimum Webman Version"></a>
-    <a href="https://packagist.org/packages/isszz/webman-sensitive"><img src="https://poser.pugx.org/isszz/webman-sensitive/v/stable" alt="Stable Version"></a>
-    <a href="https://packagist.org/packages/isszz/webman-sensitive"><img src="https://poser.pugx.org/isszz/webman-sensitive/downloads" alt="Total Downloads"></a>
-    <a href="https://packagist.org/packages/isszz/webman-sensitive"><img src="https://poser.pugx.org/isszz/webman-sensitive/license" alt="License"></a>
+    <a href="https://packagist.org/packages/xgdd1988/webman-sensitive"><img src="https://img.shields.io/badge/php->=8.0-8892BF.svg" alt="Minimum PHP Version"></a>
+    <a href="https://packagist.org/packages/xgdd1988/webman-sensitive"><img src="https://img.shields.io/badge/webman->=1.4.x-8892BF.svg" alt="Minimum Webman Version"></a>
+    <a href="https://packagist.org/packages/xgdd1988/webman-sensitive"><img src="https://poser.pugx.org/xgdd1988/webman-sensitive/v/stable" alt="Stable Version"></a>
+    <a href="https://packagist.org/packages/xgdd1988/webman-sensitive"><img src="https://poser.pugx.org/xgdd1988/webman-sensitive/downloads" alt="Total Downloads"></a>
+    <a href="https://packagist.org/packages/xgdd1988/webman-sensitive"><img src="https://poser.pugx.org/xgdd1988/webman-sensitive/license" alt="License"></a>
 </p>
 
 ## 安装
 
 ```shell
-composer require isszz/webman-sensitive
+composer require xgdd1988/webman-sensitive
 ```
+
+## 新增：二进制 DFA 词库（低内存模式）
+
+原实现用 `HashMap` 对象树存储词库，每个词树节点各持有一个 PHP 数组。以 39938 条 / 686 KB 的词库为例，会产生约 123023 个节点、常驻约 **60 MB/进程**；在 Webman/Workerman 多 worker 模式下，每个 worker 都会各自构建一份，内存随进程数线性放大。
+
+本包新增 CSR 格式的紧凑二进制 DFA 词库，运行时只读查表，不再构建 PHP 对象树：
+
+- 词库编译产物约 **1.20 MB**（123023 状态 / 123022 转移 / 3597 字符）
+- 单进程常驻内存约 **4 MB**（对比原 60 MB，降约 95%），构造耗时 0.71 s → 0.003 s
+- `is` / `check` / `get` / `replace` / `mark` 检测结果与原实现一致，对外 API 不变
+- 请先卸载原包，然后在安装本包，使用方法不变。
 
 ## 配置
 ```php
@@ -41,7 +52,10 @@ return [
         '工口',
         '里番',
         '性感美女',
-    ]
+    ],
+
+    // 可选：二进制 DFA 词库产物路径，默认 runtime/sensitive/SensitiveWord.dfa
+    // 'dfa_file' => runtime_path('sensitive/Custom.dfa'),
 ];
 
 ```
@@ -167,3 +181,33 @@ class Index
     }
 }
 ```
+
+
+
+### 自动重建与并发保护
+
+无需手动编译：首次实例化时若 `.dfa` 产物缺失，或词库文件 `mtime` 更新，会自动重建。
+
+- 编译在**短命 PHP 子进程**中执行（`exec` + `bin/compile.php --quiet`），编译期临时数组随子进程退出释放，常驻 worker 不会出现约 60 MB 的首次编译内存抖动；`exec` 被禁用时自动回退到进程内编译。
+- 使用 `flock` 排他锁（`.dfa.lock`）+ 锁内二次检查 + 带 PID 临时文件原子替换，多进程并发启动时只编译一次，不会读到半截产物。
+- 编译失败只记录 `error_log` 并回退到原文本模式，不会导致 worker 启动失败。
+- 词库文件不存在时，`Bootstrap` 也会在 `flock` 保护下先复制包内默认词库，再实例化 `Sensitive`，避免并发复制与首次启动异常。
+
+### 手动编译
+
+部署阶段可预先生成产物，避免首次请求承担编译开销：
+
+```shell
+cd /webman
+php vendor/isszz/webman-sensitive/bin/compile.php
+# 也可指定词库与输出路径，--quiet 静默输出
+php vendor/isszz/webman-sensitive/bin/compile.php path/to/SensitiveWord.txt path/to/out.dfa --quiet
+```
+
+默认读取词库 `config/plugin/isszz/webman-sensitive/SensitiveWord.txt`，产物写入 `runtime/sensitive/SensitiveWord.dfa`；可通过配置项 `dfa_file` 修改产物路径。
+
+### 兼容性说明
+
+- 直接修改词库文件后，下次实例化会自动重编译；也可手动执行上面的编译命令立即生效。
+- 调用 `add()` / `remove()` / `setFile()` / `setTree()` 等动态改词接口时，会自动退回原内存词树（恢复约 60 MB/进程的开销）。生产环境建议修改词库文件后重编译，避免走回退路径。
+- `mode => 'array'` 或无词库文件时跳过 DFA 编译。
